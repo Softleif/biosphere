@@ -29,6 +29,14 @@ use rand::rngs::StdRng;
 pub struct DecisionTree {
     decision_tree_parameters: DecisionTreeParameters,
     node: DecisionTreeNode,
+    /// Impurity-based feature importances (MDI).  Populated after [`fit`] or
+    /// [`fit_with_samples`]; `None` before training or after deserialising a
+    /// tree that was saved without importances.
+    ///
+    /// [`fit`]: DecisionTree::fit
+    /// [`fit_with_samples`]: DecisionTree::fit_with_samples
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) feature_importances: Option<Vec<f64>>,
 }
 
 impl Default for DecisionTree {
@@ -42,6 +50,7 @@ impl DecisionTree {
         DecisionTree {
             decision_tree_parameters,
             node: DecisionTreeNode::default(),
+            feature_importances: None,
         }
     }
 
@@ -74,6 +83,7 @@ impl DecisionTree {
         let mut all_false = vec![false; X.nrows()];
         let mut feature_order = Vec::with_capacity(X.ncols());
         let mut right_scratch = Vec::with_capacity(n_samples);
+        let mut feature_importances = vec![0.0; X.ncols()];
 
         self.node.split(
             X,
@@ -88,7 +98,10 @@ impl DecisionTree {
             &mut rng,
             0,
             &self.decision_tree_parameters,
+            &mut feature_importances,
         );
+
+        self.feature_importances = Some(feature_importances);
     }
 
     pub fn predict(&self, X: &ArrayView2<f64>) -> Array1<f64> {
@@ -114,6 +127,16 @@ impl DecisionTree {
             }
         }
         node.label.unwrap()
+    }
+
+    /// Per-feature impurity-based importance (MDI) for this tree.
+    ///
+    /// Returns `None` if the tree hasn't been trained yet, or if it was
+    /// deserialised from a format that predates feature-importance tracking.
+    /// The returned slice has length `n_features` and each entry is the
+    /// total impurity reduction attributed to that feature across all splits.
+    pub fn feature_importances(&self) -> Option<&[f64]> {
+        self.feature_importances.as_deref()
     }
 
     pub fn fit(&mut self, X: &ArrayView2<f64>, y: &ArrayView1<f64>) {
@@ -154,6 +177,87 @@ mod tests {
         // perfectly replicate these with another decision tree.
         assert_eq!(predictions - another_predictions, Array1::<f64>::zeros(150));
     }
+
+    #[test]
+    fn test_feature_importances_none_before_fit() {
+        let tree = DecisionTree::default();
+        assert!(tree.feature_importances().is_none());
+    }
+
+    #[test]
+    fn test_feature_importances_exist_after_fit() {
+        let data = load_iris();
+        let X = data.slice(s![.., 0..4]);
+        let y = data.slice(s![.., 4]);
+
+        let mut tree = DecisionTree::default();
+        tree.fit(&X, &y);
+
+        let importances = tree.feature_importances().unwrap();
+        assert_eq!(importances.len(), 4);
+        // At least one feature should have been used for splitting.
+        assert!(importances.iter().any(|&v| v > 0.0));
+    }
+
+    #[test]
+    fn test_feature_importances_length_matches_n_features() {
+        let data = load_iris();
+        let X = data.slice(s![.., 0..4]); // 4 features
+        let y = data.slice(s![.., 4]);
+
+        let mut tree = DecisionTree::default();
+        tree.fit(&X, &y);
+
+        let importances = tree.feature_importances().unwrap();
+        assert_eq!(importances.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod feature_importance_tests {
+    use super::*;
+    use ndarray::array;
+
+    #[test]
+    fn test_zero_variance_data_gives_zero_importances() {
+        // All features are constant — no splits possible.
+        let X = array![[1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0]];
+        let y = array![0.0, 1.0, 0.0, 1.0];
+
+        let mut tree = DecisionTree::default();
+        tree.fit(&X.view(), &y.view());
+
+        let importances = tree.feature_importances().unwrap();
+        assert_eq!(importances.len(), 2);
+        for &v in importances {
+            assert_eq!(v, 0.0);
+        }
+    }
+
+    #[test]
+    fn test_informative_feature_gets_high_importance() {
+        // Feature 0 perfectly separates the target (threshold at 0.5).
+        // Feature 1 is pure noise.
+        let X = array![
+            [0.0, 0.9],
+            [0.0, 0.1],
+            [1.0, 0.3],
+            [1.0, 0.7],
+            [0.0, 0.5],
+            [1.0, 0.2],
+        ];
+        let y = array![0.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+
+        let mut tree = DecisionTree::default();
+        tree.fit(&X.view(), &y.view());
+
+        let importances = tree.feature_importances().unwrap();
+        assert_eq!(importances.len(), 2);
+        // Feature 0 should have positive importance.
+        assert!(importances[0] > 0.0);
+        // Feature 0 should be more important than feature 1.
+        assert!(importances[0] > importances[1]);
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -178,4 +282,36 @@ fn test_serialized_deserialized_tree_predicts_same_as_fit_tree() {
     let restored_tree: DecisionTree = postcard::from_bytes(bytes.as_slice()).unwrap();
 
     assert_eq!(predictions, restored_tree.predict(&X));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn test_serialized_deserialized_tree_preserves_importances() {
+    use crate::{MaxFeatures, testing::load_iris};
+    use ndarray::s;
+
+    let data = load_iris();
+    let X = data.slice(s![.., 0..4]);
+    let y = data.slice(s![.., 4]);
+
+    let parameters = DecisionTreeParameters::default()
+        .with_max_depth(Some(4))
+        .with_max_features(MaxFeatures::Value(2))
+        .with_random_state(123);
+    let mut tree = DecisionTree::new(parameters);
+    tree.fit(&X, &y);
+
+    let original = tree.feature_importances().unwrap().to_vec();
+
+    let bytes = postcard::to_stdvec(&tree).unwrap();
+    let restored: DecisionTree = postcard::from_bytes(bytes.as_slice()).unwrap();
+
+    let roundtripped = restored.feature_importances().unwrap();
+    assert_eq!(original.len(), roundtripped.len());
+    for (i, (&a, &b)) in original.iter().zip(roundtripped.iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-12,
+            "feature {i}: original={a}, roundtripped={b}"
+        );
+    }
 }

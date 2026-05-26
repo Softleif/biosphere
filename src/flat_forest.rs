@@ -430,7 +430,6 @@ mod tests {
     use ndarray_rand::rand_distr::Uniform;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
-    use std::mem::size_of;
 
     fn make_data(
         n_samples: usize,

@@ -41,6 +41,8 @@ impl DecisionTreeNode {
         rng: &mut impl Rng,
         current_depth: usize,
         parameters: &DecisionTreeParameters,
+        // Accumulates impurity reduction per feature; length == X.ncols().
+        feature_importances: &mut [f64],
     ) {
         if let Some(depth) = parameters.max_depth
             && current_depth >= depth
@@ -98,6 +100,8 @@ impl DecisionTreeNode {
             return self.leaf_node(sum / n_samples as f64);
         }
 
+        feature_importances[best_feature] += n_samples as f64 * best_gain;
+
         let (left_samples, right_samples) = self.split_samples(
             samples,
             best_split,
@@ -121,6 +125,7 @@ impl DecisionTreeNode {
             rng,
             current_depth + 1,
             parameters,
+            feature_importances,
         );
         self.left_child = Some(Box::new(left));
 
@@ -138,6 +143,7 @@ impl DecisionTreeNode {
             rng,
             current_depth + 1,
             parameters,
+            feature_importances,
         );
         self.right_child = Some(Box::new(right));
 

@@ -247,6 +247,10 @@ impl RandomForest {
     /// directly from its bootstrap seed rather than from a secondary RNG draw. Forests
     /// trained with the same seed as v0.4.x will produce different trees starting from
     /// v0.5.0.
+    ///
+    /// After this call, [`feature_importances`](Self::feature_importances) is also
+    /// available — trees accumulate MDI importances during training regardless of
+    /// which fit method is used.
     pub fn fit_predict_oob(&mut self, X: &ArrayView2<f64>, y: &ArrayView1<f64>) -> Array1<f64> {
         let thread_pool = build_thread_pool(self.random_forest_parameters.n_jobs);
 
@@ -298,7 +302,7 @@ impl RandomForest {
 
         for (tree, oob_samples, oob_predictions_) in result {
             self.trees.push(tree);
-            for (idx, prediction) in oob_samples.into_iter().zip(oob_predictions_.into_iter()) {
+            for (idx, prediction) in oob_samples.into_iter().zip(oob_predictions_) {
                 oob_predictions[idx] += prediction;
                 oob_n_estimators[idx] += 1;
             }
@@ -314,5 +318,186 @@ impl RandomForest {
                     },
                 ),
         )
+    }
+
+    /// Per-feature impurity-based importance (MDI), normalised to sum to 1.
+    ///
+    /// Averages the per-tree importances across all estimators, then
+    /// normalises so the returned vector sums to 1.  Features that were
+    /// never used for splitting will have importance 0.
+    ///
+    /// Returns a zeroed vector if the forest hasn't been trained yet
+    /// (no trees) or if no tree recorded importances.
+    ///
+    /// ```rust
+    /// use biosphere::{RandomForest, RandomForestParameters};
+    /// use ndarray::array;
+    ///
+    /// let X = array![[0.0, 1.0], [1.0, 0.0], [0.0, 0.0], [1.0, 1.0]];
+    /// let y = array![0.0, 1.0, 0.0, 1.0];
+    ///
+    /// let mut forest = RandomForest::new(
+    ///     RandomForestParameters::default().with_n_estimators(10)
+    /// );
+    /// forest.fit(&X.view(), &y.view());
+    ///
+    /// let importances = forest.feature_importances();
+    /// assert!((importances.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    /// ```
+    pub fn feature_importances(&self) -> Vec<f64> {
+        let n_features = self
+            .trees
+            .first()
+            .and_then(|t| t.feature_importances())
+            .map(|v| v.len())
+            .unwrap_or(0);
+
+        if n_features == 0 || self.trees.is_empty() {
+            return vec![];
+        }
+
+        let mut total = vec![0.0; n_features];
+        let mut n_trees_with_importances = 0usize;
+
+        for tree in &self.trees {
+            if let Some(imp) = tree.feature_importances() {
+                for (t, &v) in total.iter_mut().zip(imp.iter()) {
+                    *t += v;
+                }
+                n_trees_with_importances += 1;
+            }
+        }
+
+        if n_trees_with_importances == 0 {
+            return total;
+        }
+
+        // Average across trees.
+        let inv_n = 1.0 / n_trees_with_importances as f64;
+        for v in &mut total {
+            *v *= inv_n;
+        }
+
+        // Normalise to sum to 1.
+        let sum: f64 = total.iter().sum();
+        if sum > 0.0 {
+            let inv_sum = 1.0 / sum;
+            for v in &mut total {
+                *v *= inv_sum;
+            }
+        }
+
+        total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    #[test]
+    fn test_forest_feature_importances_empty_before_fit() {
+        let forest = RandomForest::default();
+        let importances = forest.feature_importances();
+        assert!(importances.is_empty());
+    }
+
+    #[test]
+    fn test_forest_feature_importances_sums_to_one() {
+        let X = array![
+            [0.0, 0.1],
+            [0.0, 0.2],
+            [1.0, 0.3],
+            [1.0, 0.4],
+            [0.0, 0.5],
+            [1.0, 0.6],
+        ];
+        let y = array![0.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+
+        let mut forest = RandomForest::new(
+            RandomForestParameters::default()
+                .with_n_estimators(10)
+                .with_seed(42),
+        );
+        forest.fit(&X.view(), &y.view());
+
+        let importances = forest.feature_importances();
+        assert_eq!(importances.len(), 2);
+        let sum: f64 = importances.iter().sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-12,
+            "importances sum to {sum}, expected 1.0"
+        );
+    }
+
+    #[test]
+    fn test_forest_importances_match_feature_count() {
+        let X = array![
+            [0.0, 1.0, 2.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 2.0]
+        ];
+        let y = array![0.0, 1.0, 0.0, 1.0];
+
+        let mut forest = RandomForest::new(
+            RandomForestParameters::default()
+                .with_n_estimators(5)
+                .with_seed(7),
+        );
+        forest.fit(&X.view(), &y.view());
+
+        let importances = forest.feature_importances();
+        assert_eq!(importances.len(), 3);
+    }
+
+    #[test]
+    fn test_forest_fit_predict_oob_produces_importances() {
+        let X = array![
+            [0.0, 0.1],
+            [0.0, 0.2],
+            [1.0, 0.3],
+            [1.0, 0.4],
+            [0.0, 0.5],
+            [1.0, 0.6],
+        ];
+        let y = array![0.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+
+        let mut forest = RandomForest::new(
+            RandomForestParameters::default()
+                .with_n_estimators(10)
+                .with_seed(42),
+        );
+        let _oob = forest.fit_predict_oob(&X.view(), &y.view());
+
+        let importances = forest.feature_importances();
+        assert_eq!(importances.len(), 2);
+        let sum: f64 = importances.iter().sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-12,
+            "importances sum to {sum}, expected 1.0"
+        );
+    }
+
+    #[test]
+    fn test_forest_all_constant_features_gives_zero_importances() {
+        // All features constant — no splits possible in any tree.
+        let X = array![[1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0]];
+        let y = array![0.0, 1.0, 0.0, 1.0];
+
+        let mut forest = RandomForest::new(
+            RandomForestParameters::default()
+                .with_n_estimators(5)
+                .with_seed(1),
+        );
+        forest.fit(&X.view(), &y.view());
+
+        let importances = forest.feature_importances();
+        assert_eq!(importances.len(), 2);
+        // All zero — no splits, so sum is 0 and normalization leaves zeros.
+        for &v in &importances {
+            assert_eq!(v, 0.0);
+        }
     }
 }
