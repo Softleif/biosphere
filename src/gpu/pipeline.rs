@@ -27,6 +27,11 @@ pub enum GpuInferenceError {
         /// The timeout that was exceeded.
         timeout: Duration,
     },
+    /// A buffer range that a successful poll should have mapped was not mapped.
+    BufferMap {
+        /// Which step failed to map (e.g. "inference (UMA output readback)").
+        step: &'static str,
+    },
 }
 
 impl fmt::Display for GpuInferenceError {
@@ -34,6 +39,9 @@ impl fmt::Display for GpuInferenceError {
         match self {
             Self::Timeout { step, timeout } => {
                 write!(f, "GPU timed out during {step} after {timeout:?}")
+            }
+            Self::BufferMap { step } => {
+                write!(f, "GPU buffer range was not mapped during {step}")
             }
         }
     }
@@ -188,12 +196,13 @@ impl GpuContext {
 
     async fn new_async() -> Result<Arc<Self>, GpuInitError> {
         // --- Adapter ---
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|_| GpuInitError::NoAdapter)?;
@@ -264,7 +273,7 @@ impl GpuContext {
         // --- Compute pipelines ---
         let traverse_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("biosphere::gpu::traverse_layout"),
-            bind_group_layouts: &[&traverse_bgl],
+            bind_group_layouts: &[Some(&traverse_bgl)],
             immediate_size: 0,
         });
 
@@ -282,7 +291,7 @@ impl GpuContext {
 
         let reduce_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("biosphere::gpu::reduce_layout"),
-            bind_group_layouts: &[&reduce_bgl],
+            bind_group_layouts: &[Some(&reduce_bgl)],
             immediate_size: 0,
         });
 
@@ -384,7 +393,11 @@ impl<'forest> PredictHandle<'forest> {
                     step: "inference (UMA output readback)",
                     timeout,
                 })?;
-            let data = slice.get_mapped_range();
+            let data = slice
+                .get_mapped_range()
+                .map_err(|_| GpuInferenceError::BufferMap {
+                    step: "inference (UMA output readback)",
+                })?;
             let result = Array1::from(bytemuck::cast_slice::<u8, f32>(&data).to_vec());
             drop(data);
             self.forest.output_buffer.unmap();
@@ -406,7 +419,12 @@ impl<'forest> PredictHandle<'forest> {
                     step: "inference (discrete GPU output readback)",
                     timeout,
                 })?;
-            let data = buffer_slice.get_mapped_range();
+            let data =
+                buffer_slice
+                    .get_mapped_range()
+                    .map_err(|_| GpuInferenceError::BufferMap {
+                        step: "inference (discrete GPU output readback)",
+                    })?;
             let result = Array1::from(bytemuck::cast_slice::<u8, f32>(&data).to_vec());
             drop(data);
             staging.unmap();
@@ -750,7 +768,12 @@ impl GpuForest {
                     timeout: self.collect_timeout,
                 })?;
             {
-                let mut mapped = slice.get_mapped_range_mut();
+                let mut mapped =
+                    slice
+                        .get_mapped_range_mut()
+                        .map_err(|_| GpuInferenceError::BufferMap {
+                            step: "UMA feature buffer mapping",
+                        })?;
                 mapped.copy_from_slice(bytemuck::cast_slice(features));
             }
             self.feature_buffer.unmap();
