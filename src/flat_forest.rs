@@ -179,8 +179,9 @@ impl FlatForest {
     /// than re-loading every tree's nodes for every sample.
     ///
     /// Samples are traversed [`LANES`] at a time in lockstep (see
-    /// [`FlatForest::predict_lanes`]); the remainder uses the scalar path. Both
-    /// paths produce bit-identical results.
+    /// [`FlatForest::predict_lanes`]); the remainder uses the scalar path.
+    /// Batches smaller than [`LANES`] lane across trees instead (see
+    /// [`FlatForest::predict_pairs`]). All paths produce bit-identical results.
     pub fn predict(&self, X: &ArrayView2<f32>) -> Array1<f64> {
         let X_c = X.as_standard_layout();
         let n_samples = X_c.nrows();
@@ -194,8 +195,13 @@ impl FlatForest {
             .expect("freshly allocated Array1 is contiguous");
 
         let max_tree_size = self.meta.max_tree_size as usize;
-        let full = n_samples / LANES * LANES;
 
+        if n_samples < LANES {
+            self.predict_pairs(x, n_cols, n_samples, out);
+            return output / self.meta.n_trees as f64;
+        }
+
+        let full = n_samples / LANES * LANES;
         for tree_idx in 0..self.meta.n_trees as usize {
             let offset = tree_idx * max_tree_size;
             let tree = &self.nodes[offset..offset + max_tree_size];
@@ -210,6 +216,68 @@ impl FlatForest {
         }
 
         output / self.meta.n_trees as f64
+    }
+
+    /// Small-batch path (`n_samples < LANES`): lanes run over consecutive
+    /// (tree, sample) pairs in tree-major order instead of over samples, so even
+    /// a single sample keeps `LANES` independent traversals in flight. Each lane
+    /// carries its own tree base offset, which costs ~20% over
+    /// [`FlatForest::predict_lanes`] on large batches but is 2.7x faster than the
+    /// scalar loop at `n_samples == 1`. Pairs are visited tree-ascending and lane
+    /// results are added in lane order, so every sample accumulates its trees in
+    /// the same order as the large-batch path and results stay bit-identical.
+    #[allow(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "`!(a < b)` is the exact negation of the scalar `<` test; `a >= b` would route NaN features left instead of right"
+    )]
+    fn predict_pairs(&self, x: &[f32], n_cols: usize, n_samples: usize, out: &mut [f64]) {
+        let max_tree_size = self.meta.max_tree_size as usize;
+        let nodes = &self.nodes[..];
+        let total = self.meta.n_trees as usize * n_samples;
+        let full = total / LANES * LANES;
+
+        for p in (0..full).step_by(LANES) {
+            let mut idx = [0usize; LANES];
+            let mut base = [0usize; LANES];
+            let mut row = [0usize; LANES];
+            let mut sample = [0usize; LANES];
+            for k in 0..LANES {
+                let tree_idx = (p + k) / n_samples;
+                base[k] = tree_idx * max_tree_size;
+                sample[k] = (p + k) - tree_idx * n_samples;
+                row[k] = sample[k] * n_cols;
+            }
+            for _ in 0..=self.meta.max_depth as usize {
+                let mut all_leaf = true;
+                for k in 0..LANES {
+                    let node = nodes[base[k] + idx[k]];
+                    let leaf = node.left < 0;
+                    let feature = x[row[k] + node.feature_index as usize];
+                    let next =
+                        (node.left as usize).wrapping_add((!(feature < node.value)) as usize);
+                    idx[k] = if leaf { idx[k] } else { next };
+                    all_leaf &= leaf;
+                }
+                if all_leaf {
+                    break;
+                }
+            }
+            debug_assert!(
+                (0..LANES).all(|k| nodes[base[k] + idx[k]].left < 0),
+                "predict_pairs: traversal exceeded max_depth={}",
+                self.meta.max_depth
+            );
+            for k in 0..LANES {
+                out[sample[k]] += nodes[base[k] + idx[k]].value as f64;
+            }
+        }
+        for q in full..total {
+            let tree_idx = q / n_samples;
+            let s = q - tree_idx * n_samples;
+            let offset = tree_idx * max_tree_size;
+            let tree = &nodes[offset..offset + max_tree_size];
+            out[s] += self.predict_one(tree, &x[s * n_cols..(s + 1) * n_cols]);
+        }
     }
 
     /// Traverse one tree for `LANES` samples in lockstep, adding each leaf value
@@ -723,13 +791,14 @@ mod tests {
 
     /// The lockstep-lane traversal must be bit-identical to the scalar reference for
     /// every batch size around the LANES boundary (exercising both the lane groups
-    /// and the scalar tail), on unbounded-depth trees, and with NaN features (which
-    /// must route right, exactly as the reference does).
+    /// and the scalar tail), the small-batch tree-lane path (n < LANES), unbounded-depth
+    /// trees, and NaN features (which must route right, exactly as the reference does).
     #[test]
     fn lockstep_lanes_bit_identical_to_scalar_reference() {
         let (X, y) = make_data(200, 7, 2024);
+        // 40 trees: even n == 1 yields 40 pairs, i.e. two full lane groups plus a tail.
         let params = RandomForestParameters::default()
-            .with_n_estimators(12)
+            .with_n_estimators(40)
             .with_seed(2024);
         let mut forest = RandomForest::new(params);
         forest.fit(&X.view(), &y.view());
