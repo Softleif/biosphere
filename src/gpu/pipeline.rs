@@ -173,8 +173,8 @@ pub struct GpuContext {
     workgroup_size: u32,
     /// True when the adapter supports `MAPPABLE_PRIMARY_BUFFERS` (Apple Silicon,
     /// Vulkan UMA, DX12 UMA). On these devices the CPU and GPU share the same
-    /// physical memory, so feature upload and output readback can use direct
-    /// buffer mapping instead of staging copies.
+    /// physical memory, so output readback can map the output buffer directly
+    /// instead of going through a staging copy.
     uma: bool,
 }
 
@@ -322,8 +322,8 @@ impl GpuContext {
     /// Returns `true` if the underlying adapter is a unified-memory device
     /// (Apple Silicon, Vulkan UMA, DX12 UMA).
     ///
-    /// On UMA devices, feature upload and output readback use direct buffer
-    /// mapping instead of staging copies, reducing memory bandwidth usage.
+    /// On UMA devices, output readback maps the output buffer directly instead
+    /// of going through a staging copy.
     pub fn is_uma(&self) -> bool {
         self.uma
     }
@@ -552,8 +552,8 @@ impl GpuForest {
     /// once and then [`GpuForest::with_context`] for each forest so the device
     /// and compiled pipelines are shared.
     ///
-    /// On Apple Silicon and other unified-memory adapters, feature upload and
-    /// output readback use direct buffer mapping instead of staging copies,
+    /// On Apple Silicon and other unified-memory adapters, output readback
+    /// maps the output buffer directly instead of going through a staging copy,
     /// eliminating redundant data movement within the shared memory pool.
     ///
     /// Node thresholds and leaf values are already `f32` in [`FlatForest`], so
@@ -580,13 +580,7 @@ impl GpuForest {
         let feature_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("biosphere::gpu::features"),
             size: (max_samples * n_features * size_of::<f32>()) as u64,
-            usage: if uma {
-                // MAP_WRITE: CPU can write directly; Metal allocates as
-                // MTLStorageModeShared, so no staging blit is needed.
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE
-            } else {
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
-            },
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -676,8 +670,8 @@ impl GpuForest {
     /// Returns `true` if this forest is running on a unified-memory adapter
     /// (Apple Silicon, Vulkan UMA, DX12 UMA).
     ///
-    /// On UMA devices, feature upload and output readback use direct buffer
-    /// mapping instead of staging copies, reducing memory bandwidth usage.
+    /// On UMA devices, output readback maps the output buffer directly instead
+    /// of going through a staging copy.
     pub fn is_uma(&self) -> bool {
         self.shared.ctx.uma
     }
@@ -748,38 +742,13 @@ impl GpuForest {
         let per_tree_bytes = (n_samples * n_trees * size_of::<f32>()) as u64;
         let output_bytes = (n_samples * size_of::<f32>()) as u64;
 
-        if ctx.uma {
-            // UMA path: map feature_buffer directly and write without a staging blit.
-            // The buffer is guaranteed to be free here (enforced by the busy flag above).
-            // Use collect_timeout (not a hardcoded value) to detect wgpu validation errors
-            // that would otherwise block forever, while still respecting the caller's
-            // configured latency budget.
-            let slice = self.feature_buffer.slice(..feature_bytes);
-            slice.map_async(wgpu::MapMode::Write, |r| {
-                r.expect("feature buffer map failed");
-            });
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(self.collect_timeout),
-                })
-                .map_err(|_| GpuInferenceError::Timeout {
-                    step: "UMA feature buffer mapping (a wgpu validation error may have occurred)",
-                    timeout: self.collect_timeout,
-                })?;
-            {
-                let mut mapped =
-                    slice
-                        .get_mapped_range_mut()
-                        .map_err(|_| GpuInferenceError::BufferMap {
-                            step: "UMA feature buffer mapping",
-                        })?;
-                mapped.copy_from_slice(bytemuck::cast_slice(features));
-            }
-            self.feature_buffer.unmap();
-        } else {
-            queue.write_buffer(&self.feature_buffer, 0, bytemuck::cast_slice(features));
-        }
+        // Uploaded the same way on every adapter. Mapping the buffer directly
+        // on UMA saved a staging copy, but `map_async` only completes once the
+        // device has finished *every* earlier submission, which serialised the
+        // upload behind whatever the previous forest on the same device was
+        // still computing. `write_buffer` never waits; wgpu stages the bytes and
+        // copies them ahead of the next submission.
+        queue.write_buffer(&self.feature_buffer, 0, bytemuck::cast_slice(features));
 
         // Sub-range bind groups so that arrayLength() in the shaders reflects
         // the actual n_samples, not the full max_samples capacity.
