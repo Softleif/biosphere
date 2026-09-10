@@ -958,36 +958,3 @@ fn storage_rw_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 fn lock_fault(fault: &Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
     fault.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A validation error must be recorded, not panicked on, and must fail
-    /// every later use of the context.
-    #[test]
-    fn device_errors_are_recorded_not_panicked() {
-        let Ok(ctx) = GpuContext::new() else {
-            eprintln!("no GPU adapter, skipping");
-            return;
-        };
-        assert!(ctx.check_fault().is_ok());
-
-        // Mapped-at-creation buffers must be a multiple of 4 bytes; wgpu's
-        // default handler would panic on this.
-        let _bad = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("biosphere::gpu::test_invalid"),
-            size: 3,
-            usage: wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: true,
-        });
-
-        let error = ctx
-            .check_fault()
-            .expect_err("validation error was not recorded");
-        assert!(
-            matches!(error, GpuInferenceError::Device { .. }),
-            "unexpected error: {error}"
-        );
-    }
-}

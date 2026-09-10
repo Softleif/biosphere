@@ -5,7 +5,7 @@
 #[cfg(feature = "gpu")]
 mod gpu_tests {
     #![allow(non_snake_case)]
-    use biosphere::gpu::GpuForest;
+    use biosphere::gpu::{GpuForest, GpuInferenceError};
     use biosphere::{FlatForest, RandomForest, RandomForestParameters};
     use ndarray::Array2;
     use ndarray_rand::RandomExt;
@@ -56,6 +56,40 @@ mod gpu_tests {
                 ((*cpu as f32) - gpu).abs() < tol,
                 "sample {i}: cpu={cpu}, gpu={gpu}"
             );
+        }
+    }
+
+    /// A device error must come back as `GpuInferenceError::Device`, not as
+    /// a panic from wgpu's default error handler. Buffers larger than wgpu's
+    /// default `max_buffer_size` (256 MiB) fail validation on every adapter,
+    /// so an oversized `max_samples` provokes one deterministically.
+    #[test]
+    fn oversized_buffers_are_an_error_not_a_panic() {
+        let n_features = 10;
+        let (train_x, train_y) = make_data(150, n_features, 42);
+
+        let params = RandomForestParameters::default()
+            .with_n_estimators(20)
+            .with_seed(1);
+        let mut forest = RandomForest::new(params);
+        forest.fit(&train_x.view(), &train_y.view());
+        let flat = FlatForest::from_forest(&forest, n_features);
+
+        // 20M samples × 20 trees × 4 B = 1.6 GB of per-tree intermediates.
+        let gpu_forest = GpuForest::from_flat_forest(&flat, 20_000_000).unwrap();
+
+        let (test_x, _) = make_data(100, n_features, 99);
+        let test_x_f32 = test_x.mapv(|v| v as f32);
+        let error = gpu_forest
+            .predict(&test_x_f32.view())
+            .expect_err("oversized buffers must fail");
+
+        match error {
+            GpuInferenceError::Device { message } => assert!(
+                message.contains("maximum buffer size"),
+                "unexpected device error: {message}"
+            ),
+            other => panic!("expected a device error, got {other}"),
         }
     }
 
