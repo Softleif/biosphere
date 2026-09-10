@@ -1,8 +1,8 @@
 use crate::flat_forest::{FlatForest, FlatNode, ForestMeta};
 use ndarray::{Array1, ArrayView2};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use wgpu::util::DeviceExt;
 
@@ -32,6 +32,15 @@ pub enum GpuInferenceError {
         /// Which step failed to map (e.g. "inference (UMA output readback)").
         step: &'static str,
     },
+    /// The device reported an error wgpu would otherwise have panicked on: a
+    /// validation error, running out of memory, or the device being lost.
+    ///
+    /// The context stays faulted, so every later submission on it returns this
+    /// too; the caller has to fall back to something other than this device.
+    Device {
+        /// wgpu's own description of the first error the device reported.
+        message: String,
+    },
 }
 
 impl fmt::Display for GpuInferenceError {
@@ -43,6 +52,7 @@ impl fmt::Display for GpuInferenceError {
             Self::BufferMap { step } => {
                 write!(f, "GPU buffer range was not mapped during {step}")
             }
+            Self::Device { message } => write!(f, "GPU device reported an error: {message}"),
         }
     }
 }
@@ -176,9 +186,25 @@ pub struct GpuContext {
     /// physical memory, so output readback can map the output buffer directly
     /// instead of going through a staging copy.
     uma: bool,
+    /// The first error the device reported through wgpu's uncaptured-error or
+    /// device-lost callbacks. wgpu's default for those is to panic, which on a
+    /// caller's worker thread takes the process down; recording it instead lets
+    /// [`GpuForest::predict_submit`] and [`PredictHandle::collect`] return
+    /// [`GpuInferenceError::Device`].
+    fault: Arc<Mutex<Option<String>>>,
 }
 
 impl GpuContext {
+    /// `Err` once the device has reported an error; see [`GpuInferenceError::Device`].
+    pub fn check_fault(&self) -> Result<(), GpuInferenceError> {
+        match lock_fault(&self.fault).as_ref() {
+            Some(message) => Err(GpuInferenceError::Device {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Initialise a GPU device and compile the compute pipelines.
     ///
     /// Selects the highest-performance available adapter. Returns an
@@ -231,6 +257,24 @@ impl GpuContext {
             })
             .await
             .map_err(GpuInitError::device_creation)?;
+
+        // Keep the first report: a lost device tends to produce a cascade of
+        // validation errors, and the first one is the one that says why.
+        let fault: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let record = |fault: &Arc<Mutex<Option<String>>>| {
+            let fault = Arc::clone(fault);
+            move |message: String| {
+                lock_fault(&fault).get_or_insert(message);
+            }
+        };
+        let on_error = record(&fault);
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            on_error(error.to_string())
+        }));
+        let on_lost = record(&fault);
+        device.set_device_lost_callback(move |reason, message| {
+            on_lost(format!("device lost ({reason:?}): {message}"))
+        });
 
         // --- Bind group layouts ---
         let traverse_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -316,6 +360,7 @@ impl GpuContext {
             reduce_bgl,
             workgroup_size,
             uma,
+            fault,
         }))
     }
 
@@ -381,9 +426,9 @@ impl<'forest> PredictHandle<'forest> {
             // UMA path: output_buffer has MAP_READ usage, so we read directly
             // without a staging copy. The poll also waits for the GPU submission.
             let slice = self.forest.output_buffer.slice(..self.output_bytes);
-            slice.map_async(wgpu::MapMode::Read, |r| {
-                r.expect("GPU output buffer mapping failed");
-            });
+            // A failed map is reported by `get_mapped_range` below, and its
+            // cause by `check_fault`; panicking here would do so inside `poll`.
+            slice.map_async(wgpu::MapMode::Read, |_| {});
             device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(self.submit_idx),
@@ -393,6 +438,7 @@ impl<'forest> PredictHandle<'forest> {
                     step: "inference (UMA output readback)",
                     timeout,
                 })?;
+            self.forest.shared.ctx.check_fault()?;
             let data = slice
                 .get_mapped_range()
                 .map_err(|_| GpuInferenceError::BufferMap {
@@ -407,9 +453,7 @@ impl<'forest> PredictHandle<'forest> {
             // command encoder; map that and read back.
             let staging = self.forest.staging_buffer.as_ref().unwrap();
             let buffer_slice = staging.slice(..self.output_bytes);
-            buffer_slice.map_async(wgpu::MapMode::Read, |result| {
-                result.expect("GPU staging buffer mapping failed");
-            });
+            buffer_slice.map_async(wgpu::MapMode::Read, |_| {});
             device
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(self.submit_idx),
@@ -419,6 +463,7 @@ impl<'forest> PredictHandle<'forest> {
                     step: "inference (discrete GPU output readback)",
                     timeout,
                 })?;
+            self.forest.shared.ctx.check_fault()?;
             let data =
                 buffer_slice
                     .get_mapped_range()
@@ -707,6 +752,8 @@ impl GpuForest {
             return Ok(None);
         }
 
+        self.shared.ctx.check_fault()?;
+
         assert!(
             !self.busy.swap(true, Ordering::Acquire),
             "predict_submit called on a GpuForest that already has an outstanding PredictHandle; \
@@ -903,5 +950,44 @@ fn storage_rw_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
             min_binding_size: None,
         },
         count: None,
+    }
+}
+
+/// A poisoned lock only means another thread panicked while recording; the
+/// recorded message is still what we want.
+fn lock_fault(fault: &Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
+    fault.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A validation error must be recorded, not panicked on, and must fail
+    /// every later use of the context.
+    #[test]
+    fn device_errors_are_recorded_not_panicked() {
+        let Ok(ctx) = GpuContext::new() else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        assert!(ctx.check_fault().is_ok());
+
+        // Mapped-at-creation buffers must be a multiple of 4 bytes; wgpu's
+        // default handler would panic on this.
+        let _bad = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("biosphere::gpu::test_invalid"),
+            size: 3,
+            usage: wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: true,
+        });
+
+        let error = ctx
+            .check_fault()
+            .expect_err("validation error was not recorded");
+        assert!(
+            matches!(error, GpuInferenceError::Device { .. }),
+            "unexpected error: {error}"
+        );
     }
 }
