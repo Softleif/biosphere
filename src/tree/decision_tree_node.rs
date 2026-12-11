@@ -50,7 +50,9 @@ impl DecisionTreeNode {
             return self.leaf_node(sum / n_samples as f64);
         }
 
-        if n_samples <= parameters.min_samples_split {
+        if n_samples <= parameters.min_samples_split
+            || n_samples < 2 * parameters.min_samples_leaf.max(1)
+        {
             return self.leaf_node(sum / n_samples as f64);
         }
 
@@ -84,8 +86,14 @@ impl DecisionTreeNode {
                 continue;
             }
 
-            let (split, split_val, gain, left_sum) =
-                self.find_best_split(X, y, feature, samples[feature], sum);
+            let (split, split_val, gain, left_sum) = self.find_best_split(
+                X,
+                y,
+                feature,
+                samples[feature],
+                sum,
+                parameters.min_samples_leaf,
+            );
 
             if gain > best_gain {
                 best_gain = gain;
@@ -151,7 +159,8 @@ impl DecisionTreeNode {
         self.feature_value = Some(best_split_val);
     }
 
-    /// Find the best split in `self.X[samples, feature]`.
+    /// Find the best split in `self.X[samples, feature]` that leaves at least
+    /// `min_samples_leaf` samples on either side.
     fn find_best_split(
         &self,
         X: &ArrayView2<f64>,
@@ -159,6 +168,7 @@ impl DecisionTreeNode {
         feature: usize,
         samples: &[usize],
         sum: f64,
+        min_samples_leaf: usize,
     ) -> (usize, f64, f64, f64) {
         let n = samples.len();
         let mut cumsum = 0.;
@@ -171,6 +181,12 @@ impl DecisionTreeNode {
             debug_assert!(X[[samples[s], feature]] >= X[[samples[s - 1], feature]]);
 
             cumsum += y[samples[s - 1]];
+
+            // The cumulative sum has to run over every sample, so a split too close to
+            // either end is skipped rather than left out of the loop.
+            if s < min_samples_leaf || n - s < min_samples_leaf {
+                continue;
+            }
 
             // Hackedy hack.
             if X[[samples[s], feature]] - X[[samples[s - 1], feature]] < SPLIT_VALUE_THRESHOLD {
@@ -401,11 +417,37 @@ mod tests {
             feature,
             &samples,
             y.slice(s![start..stop]).sum(),
+            1,
         );
 
         assert_eq!((expected_split, expected_split_val), (split, split_val));
 
         assert_approx_eq!(expected_gain, gain);
+    }
+
+    #[rstest]
+    #[case(1, 1)]
+    #[case(2, 2)]
+    #[case(3, 3)]
+    #[case(4, 0)]
+    fn test_find_best_split_keeps_min_samples_leaf(
+        #[case] min_samples_leaf: usize,
+        #[case] expected_split: usize,
+    ) {
+        let X = arr2(&[[0.], [1.], [2.], [3.], [4.], [5.]]);
+        let y = arr1(&[7., 1., 1., 1., 1., 1.]);
+        let samples = (0..6).collect::<Vec<usize>>();
+
+        let (split, _, _, _) = DecisionTreeNode::default().find_best_split(
+            &X.view(),
+            &y.view(),
+            0,
+            &samples,
+            y.sum(),
+            min_samples_leaf,
+        );
+
+        assert_eq!(split, expected_split);
     }
 
     #[test]
@@ -423,7 +465,7 @@ mod tests {
         });
 
         let (split, split_val, gain, sum) =
-            node.find_best_split(&X.view(), &y.view(), 0, &samples, 0.);
+            node.find_best_split(&X.view(), &y.view(), 0, &samples, 0., 1);
         assert_eq!((split, split_val, gain, sum), (0, 0., 0., 0.));
     }
 

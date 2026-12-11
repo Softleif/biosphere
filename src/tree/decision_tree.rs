@@ -178,6 +178,50 @@ mod tests {
         assert_eq!(predictions - another_predictions, Array1::<f64>::zeros(150));
     }
 
+    fn leaf_of<'a>(node: &'a DecisionTreeNode, row: &ArrayView1<f64>) -> &'a DecisionTreeNode {
+        match (node.feature_index, node.feature_value) {
+            (Some(feature), Some(value)) => {
+                let child = if row[feature] < value {
+                    &node.left_child
+                } else {
+                    &node.right_child
+                };
+                leaf_of(child.as_deref().expect("a split node has both children"), row)
+            }
+            _ => node,
+        }
+    }
+
+    #[rstest]
+    #[case(1)]
+    #[case(5)]
+    #[case(20)]
+    #[case(80)]
+    fn test_every_leaf_holds_min_samples_leaf(#[case] min_samples_leaf: usize) {
+        let data = load_iris();
+        let X = data.slice(s![.., 0..4]);
+        let y = data.slice(s![.., 4]);
+        let parameters = DecisionTreeParameters::default()
+            .with_max_depth(None)
+            .with_min_samples_leaf(min_samples_leaf);
+        let mut tree = DecisionTree::new(parameters);
+        tree.fit(&X, &y);
+
+        let mut per_leaf = std::collections::HashMap::<*const DecisionTreeNode, usize>::new();
+        for row in X.rows() {
+            *per_leaf.entry(leaf_of(tree.root(), &row)).or_default() += 1;
+        }
+
+        assert!(
+            per_leaf.values().all(|&n| n >= min_samples_leaf),
+            "leaf sizes {:?}",
+            per_leaf.values().collect::<Vec<_>>()
+        );
+        if min_samples_leaf * 2 > X.nrows() {
+            assert_eq!(per_leaf.len(), 1);
+        }
+    }
+
     #[test]
     fn test_feature_importances_none_before_fit() {
         let tree = DecisionTree::default();
